@@ -1,0 +1,11 @@
+services:
+  web:
+    build: .
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - escala_data:/app/data
+    environment:
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+volumes:
+  escala_data:

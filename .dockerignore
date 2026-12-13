@@ -1,0 +1,33 @@
+# Banco de dados e backups
+data/
+**/*.db
+**/*.sqlite
+**/*.sqlite3
+**/*.sqlite3-*
+**/backup_*
+
+# Variáveis de ambiente
+.env
+.env.*
+
+# Python
+**/__pycache__/
+**/*.py[cod]
+.pytest_cache/
+.coverage
+
+# Ambiente virtual
+.venv/
+venv/
+
+# Git
+.git/
+.gitignore
+
+# Editores
+.vscode/
+.idea/
+
+# Arquivos temporários
+**/*.log
+**/*.tmp

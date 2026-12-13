@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+    <title>Escala | Gestão de equipes</title>
+
+    <link rel="stylesheet" href="/style.css">
+    <script defer src="/app.js"></script>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+</head>
+
+<body>
+
+    <!-- Cabeçalho -->
+    <header>
+        <strong>
+            ESCALA
+            <span> / Gestão de equipes</span>
+        </strong>
+
+        <button id="logout" type="button" hidden>
+            Sair
+        </button>
+    </header>
+
+    <main>
+
+        <!-- Login -->
+        <section id="login">
+
+            <h1>Acesse sua conta</h1>
+
+            <form id="loginForm">
+
+                <label>
+                    Usuário
+                    <input
+                        type="text"
+                        name="name"
+                        autocomplete="username"
+                        required
+                    >
+                </label>
+
+                <label>
+                    Senha
+                    <input
+                        type="password"
+                        name="password"
+                        autocomplete="current-password"
+                        required
+                    >
+                </label>
+
+                <button type="submit">
+                    Entrar
+                </button>
+
+            </form>
+
+        </section>
+
+        <!-- Área principal do sistema -->
+        <div id="app" hidden>
+
+            <!-- Menu de navegação -->
+            <nav id="nav"></nav>
+
+            <!-- Mensagens de sucesso e erro -->
+            <div id="message" role="status" hidden></div>
+
+            <!-- Conteúdo dinâmico -->
+            <section id="content"></section>
+
+        </div>
+
+    </main>
+
+    <!-- Janela de autorização de folga -->
+    <dialog
+        id="authorizeOffDialog"
+        class="modal"
+        aria-labelledby="authorizeOffTitle"
+    >
+
+        <form id="authorizeOffForm">
+
+            <!-- Cabeçalho da janela -->
+            <div class="modal-header">
+
+                <h2 id="authorizeOffTitle">
+                    Autorizar folga
+                </h2>
+
+                <button
+                    type="button"
+                    id="closeAuthorizeOff"
+                    class="modal-close"
+                    aria-label="Fechar"
+                >
+                    &times;
+                </button>
+
+            </div>
+
+            <!-- Conteúdo da janela -->
+            <div class="modal-body">
+
+                <!-- Informações da escala -->
+                <div class="authorization-details">
+
+                    <div>
+                        <small>Funcionário</small>
+                        <strong id="authorizationEmployee"></strong>
+                    </div>
+
+                    <div>
+                        <small>Turno</small>
+                        <strong id="authorizationTurn"></strong>
+                    </div>
+
+                    <div>
+                        <small>Data do domingo</small>
+                        <strong id="authorizationDay"></strong>
+                    </div>
+
+                    <div>
+                        <small>Folga original</small>
+                        <strong id="authorizationOriginalOff"></strong>
+                    </div>
+
+                </div>
+
+                <!-- Nova data da folga -->
+                <label>
+                    Nova data da folga
+
+                    <input
+                        type="date"
+                        name="off"
+                        required
+                    >
+                </label>
+
+                <!-- Justificativa opcional -->
+                <label>
+                    Justificativa (opcional)
+
+                    <textarea
+                        name="reason"
+                        rows="3"
+                        placeholder="Informe o motivo, se necessário."
+                    ></textarea>
+                </label>
+
+            </div>
+
+            <!-- Botões da janela -->
+            <div class="modal-footer">
+
+                <button
+                    type="button"
+                    id="cancelAuthorizeOff"
+                    class="secondary"
+                >
+                    Cancelar
+                </button>
+
+                <button type="submit">
+                    Autorizar folga
+                </button>
+
+            </div>
+
+        </form>
+
+    </dialog>
+
+</body>
+
+</html>
