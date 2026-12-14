@@ -1,9 +1,23 @@
 FROM python:3.12-slim
+
+ENV PYTHONUNBUFFERED=1
+ENV PYTHONDONTWRITEBYTECODE=1
+ENV PORT=8000
+
 WORKDIR /app
+
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt && useradd -m appuser && mkdir -p /app/data && chown appuser /app/data
+
+RUN pip install --no-cache-dir -r requirements.txt \
+    && useradd -m appuser \
+    && mkdir -p /app/data \
+    && chown appuser:appuser /app/data
+
 COPY *.py ./
 COPY static static
+
 USER appuser
+
 EXPOSE 8000
+
 CMD ["python", "app.py"]

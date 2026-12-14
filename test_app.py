@@ -1,8 +1,11 @@
 import datetime as dt
+from actions import save_holiday
+from actions import remove_holiday
 import tempfile
 import unittest
 import json
 import threading
+import sqlite3
 
 from pathlib import Path
 from unittest.mock import patch
@@ -35,7 +38,513 @@ from security import (
 
 
 class ScheduleTests(unittest.TestCase):
+    def test_api_real_database_lock(self):
+        self.c.execute(
+            """
+            INSERT INTO sessions(token, uid, expires)
+            VALUES ('test-token', 1, '2099-01-01')
+            """
+        )
+
+        port = self.start_test_server()
+        original_db = database.db
+
+        def fast_db():
+            c = original_db()
+            c.execute("PRAGMA busy_timeout=100")
+            return c
+
+        def request_employee():
+            conn = HTTPConnection(
+                "127.0.0.1", port, timeout=10
+            )
+
+            try:
+                conn.request(
+                    "POST",
+                    "/api/employee",
+                    body=json.dumps({
+                        "name": "Teste bloqueio real",
+                        "day": 1,
+                        "morning": 1,
+                        "afternoon": 1,
+                        "overnight": 0,
+                    }),
+                    headers={
+                        "Content-Type": "application/json",
+                        "Cookie": "session=test-token",
+                        "X-CSRF": "test-token",
+                    },
+                )
+
+                response = conn.getresponse()
+
+                return (
+                    response.status,
+                    json.loads(response.read()),
+                    response.getheader("Retry-After"),
+                )
+            finally:
+                conn.close()
+
+        with patch("database.db", side_effect=fast_db):
+            self.c.execute("BEGIN IMMEDIATE")
+
+            try:
+                status, data, retry = request_employee()
+
+                self.assertEqual(status, 503)
+                self.assertEqual(retry, "2")
+                self.assertFalse(data.get("ok", False))
+            finally:
+                self.c.rollback()
+
+            status, data, _ = request_employee()
+
+            self.assertEqual(status, 200)
+            self.assertTrue(data["ok"])
+
+        count = self.c.execute(
+            """
+            SELECT COUNT(*) FROM employees
+            WHERE name='Teste bloqueio real'
+            """
+        ).fetchone()[0]
+
+        self.assertEqual(count, 1)
+
+    def test_api_database_error_responses(self):
+        import sqlite3
+
+        self.c.execute(
+            """
+            INSERT INTO sessions(token, uid, expires)
+            VALUES ('test-token', 1, '2099-01-01')
+            """
+        )
+
+        port = self.start_test_server()
+
+        busy = sqlite3.OperationalError("database is locked")
+        busy.sqlite_errorcode = sqlite3.SQLITE_BUSY
+
+        locked = sqlite3.OperationalError("table is locked")
+        locked.sqlite_errorcode = sqlite3.SQLITE_LOCKED
+
+        cases = (
+            (sqlite3.IntegrityError("Detalhe interno"), 409),
+            (sqlite3.OperationalError("Detalhe interno"), 500),
+            (sqlite3.DatabaseError("Detalhe interno"), 500),
+            (busy, 503),
+            (locked, 503),
+            (KeyError("Campo interno"), 400),
+        )
+
+        for error, expected in cases:
+            with self.subTest(status=expected, error=error):
+                with patch("app.save_employee", side_effect=error):
+                    conn = HTTPConnection(
+                        "127.0.0.1", port, timeout=10
+                    )
+
+                    try:
+                        conn.request(
+                            "POST",
+                            "/api/employee",
+                            body="{}",
+                            headers={
+                                "Content-Type": "application/json",
+                                "Cookie": "session=test-token",
+                                "X-CSRF": "test-token",
+                            },
+                        )
+
+                        response = conn.getresponse()
+                        data = json.loads(response.read())
+
+                        self.assertEqual(
+                            response.status, expected
+                        )
+                        self.assertNotIn(
+                            str(error), data["error"]
+                        )
+                        self.assertFalse(data.get("ok", False))
+
+                        if expected == 503:
+                            self.assertEqual(
+                                response.getheader("Retry-After"),
+                                "2",
+                            )
+                    finally:
+                        conn.close()
+
+    def test_api_commit_failure(self):
+        import sqlite3
+
+        self.c.execute(
+            """
+            INSERT INTO sessions(token, uid, expires)
+            VALUES ('test-token', 1, '2099-01-01')
+            """
+        )
+
+        port = self.start_test_server()
+
+        class FailingConnection(sqlite3.Connection):
+            def commit(self):
+                raise sqlite3.OperationalError(
+                    "Falha simulada no commit"
+                )
+
+        def failing_db():
+            c = sqlite3.connect(
+                database.DB,
+                factory=FailingConnection,
+            )
+            c.row_factory = sqlite3.Row
+            c.execute("PRAGMA foreign_keys=ON")
+            c.execute("PRAGMA recursive_triggers=ON")
+            return c
+
+        with patch("database.db", side_effect=failing_db):
+            conn = HTTPConnection("127.0.0.1", port, timeout=10)
+
+            try:
+                conn.request(
+                    "POST",
+                    "/api/employee",
+                    body=json.dumps({
+                        "name": "Teste commit",
+                        "day": 1,
+                        "morning": 1,
+                        "afternoon": 1,
+                        "overnight": 0,
+                    }),
+                    headers={
+                        "Content-Type": "application/json",
+                        "Cookie": "session=test-token",
+                        "X-CSRF": "test-token",
+                    },
+                )
+
+                response = conn.getresponse()
+                data = json.loads(response.read())
+
+                self.assertGreaterEqual(response.status, 400)
+                self.assertFalse(data.get("ok", False))
+            finally:
+                conn.close()
+
+        count = self.c.execute(
+            """
+            SELECT COUNT(*) FROM employees
+            WHERE name='Teste commit'
+            """
+        ).fetchone()[0]
+
+        self.assertEqual(count, 0)
+
+    def test_api_transaction_rollback(self):
+        self.c.execute(
+            """
+            INSERT INTO sessions(token, uid, expires)
+            VALUES ('test-token', 1, '2099-01-01')
+            """
+        )
+
+        port = self.start_test_server()
+
+        def failing_action(c, x, u, action):
+            c.execute(
+                "INSERT INTO employees(name) VALUES ('Teste rollback')"
+            )
+            raise ValueError("Falha simulada")
+
+        with patch("app.save_employee", side_effect=failing_action):
+            conn = HTTPConnection("127.0.0.1", port, timeout=10)
+
+            try:
+                conn.request(
+                    "POST",
+                    "/api/employee",
+                    body="{}",
+                    headers={
+                        "Content-Type": "application/json",
+                        "Cookie": "session=test-token",
+                        "X-CSRF": "test-token",
+                    },
+                )
+                response = conn.getresponse()
+                response.read()
+                self.assertEqual(response.status, 400)
+            finally:
+                conn.close()
+
+        count = self.c.execute(
+            """
+            SELECT COUNT(*) FROM employees
+            WHERE name='Teste rollback'
+            """
+        ).fetchone()[0]
+
+        self.assertEqual(count, 0)
+
+    def test_api_login_session_persistence(self):
+        port = self.start_test_server()
+
+        status, data = self.login_request(
+            port, "admin", "SenhaTemporariaTeste123!"
+        )
+
+        self.assertEqual(status, 200)
+        self.assertTrue(data["ok"])
+
+        count = self.c.execute(
+            "SELECT COUNT(*) FROM sessions"
+        ).fetchone()[0]
+
+        self.assertEqual(count, 1)
+
+    def test_api_concurrent_employee_creation(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        self.c.execute(
+            """
+            INSERT INTO sessions(token, uid, expires)
+            VALUES ('test-token', 1, '2099-01-01')
+            """
+        )
+
+        port = self.start_test_server()
+
+        def create_employee():
+            conn = HTTPConnection("127.0.0.1", port, timeout=10)
+
+            try:
+                conn.request(
+                    "POST",
+                    "/api/employee",
+                    body=json.dumps({
+                        "name": "Teste concorrencia",
+                        "day": 1,
+                        "morning": 1,
+                        "afternoon": 1,
+                        "overnight": 0,
+                    }),
+                    headers={
+                        "Content-Type": "application/json",
+                        "Cookie": "session=test-token",
+                        "X-CSRF": "test-token",
+                    },
+                )
+                response = conn.getresponse()
+                response.read()
+                return response.status
+            finally:
+                conn.close()
+
+        with ThreadPoolExecutor(max_workers=5) as executor:
+            statuses = list(
+                executor.map(
+                    lambda _: create_employee(), range(5)
+                )
+            )
+
+        self.assertEqual(statuses.count(200), 1)
+        self.assertEqual(statuses.count(400), 4)
+
+        count = self.c.execute(
+            """
+            SELECT COUNT(*) FROM employees
+            WHERE name='Teste concorrencia'
+            """
+        ).fetchone()[0]
+
+        self.assertEqual(count, 1)
+
+    def test_database_invalid_absence_dates(self):
+        periods = (
+            ("2027-02-30", "2027-03-05"),
+            ("2027-02-20", "2027-02-30"),
+            ("invalid", "2027-03-05"),
+        )
+
+        for start, end in periods:
+            with self.subTest(start=start, end=end):
+                with self.assertRaises(sqlite3.IntegrityError):
+                    self.c.execute(
+                        """
+                        INSERT INTO absences(
+                            employee, start, end, kind
+                        )
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        (1, start, end, "Afastamento"),
+                    )
+
+    def test_database_invalid_off_dates(self):
+        periods = (
+            ("2027-02-30", None),
+            (None, "2027-02-30"),
+            ("invalid", None),
+        )
+
+        for off, original in periods:
+            with self.subTest(off=off, original=original):
+                with self.assertRaises(sqlite3.IntegrityError):
+                    self.c.execute(
+                        """
+                        INSERT INTO shifts(
+                            day, slot, employee, off, original_off
+                        )
+                        VALUES (?, ?, ?, ?, ?)
+                        """,
+                        ("2027-01-03", 3, 4, off, original),
+                    )
+
+    def test_database_invalid_calendar_date(self):
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.c.execute(
+                """
+                INSERT INTO holidays(day, name)
+                VALUES (?, ?)
+                """,
+                ("2027-02-30", "Data invalida"),
+            )
+
+    def test_database_invalid_month(self):
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.c.execute(
+                "INSERT INTO months(month) VALUES (?)",
+                ("2027-13",),
+            )
+
+    def test_database_fractional_employee_day(self):
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.c.execute(
+                """
+                UPDATE employees SET day=1.5
+                WHERE id=1
+                """
+            )
+
+    def test_database_replace_user_with_session(self):
+        uid = self.c.execute(
+            "SELECT id FROM users LIMIT 1"
+        ).fetchone()[0]
+
+        self.c.execute(
+            """
+            INSERT INTO sessions(token, uid, expires)
+            VALUES (?, ?, ?)
+            """,
+            ("test-token", uid, "2027-01-01"),
+        )
+
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.c.execute(
+                """
+                INSERT OR REPLACE INTO users(name, password, role)
+                SELECT name, password, role
+                FROM users WHERE id=?
+                """,
+                (uid,),
+            )
+
+    def test_database_invalid_records(self):
+        statements = (
+            "INSERT INTO users(name) VALUES ('teste')",
+            "INSERT INTO employees(name) VALUES ('')",
+            "INSERT INTO employees(name, active) VALUES ('Teste', 2)",
+            "INSERT INTO employees(name, day) VALUES ('Teste', 7)",
+            "INSERT INTO absences(employee) VALUES (1)",
+            "INSERT INTO holidays(day) VALUES ('2027-01-12')",
+            "INSERT INTO shifts(day, slot) VALUES (NULL, 3)",
+            "INSERT INTO shifts(day, slot) VALUES ('2027-01-03', 9)",
+            "INSERT INTO months(month, locked) VALUES ('2027-01', 2)",
+        )
+
+        for statement in statements:
+            with self.subTest(statement=statement):
+                with self.assertRaises(sqlite3.IntegrityError):
+                    self.c.execute(statement)
+
+    def test_database_invalid_updates(self):
+        statements = (
+            "UPDATE employees SET active=3 WHERE id=1",
+            "UPDATE employees SET day=0 WHERE id=1",
+            "UPDATE employees SET morning=1 WHERE id=1",
+            "UPDATE users SET role='invalid'",
+            "UPDATE users SET password=NULL",
+        )
+
+        for statement in statements:
+            with self.subTest(statement=statement):
+                with self.assertRaises(sqlite3.IntegrityError):
+                    self.c.execute(statement)
+
+    def test_database_orphan_session(self):
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.c.execute(
+                """
+                INSERT INTO sessions(token, uid, expires)
+                VALUES (?, ?, ?)
+                """,
+                ("test-token", 999999, "2027-01-01"),
+            )
+
+    def test_database_protect_user_sessions(self):
+        uid = self.c.execute(
+            "SELECT id FROM users LIMIT 1"
+        ).fetchone()[0]
+
+        self.c.execute(
+            """
+            INSERT INTO sessions(token, uid, expires)
+            VALUES (?, ?, ?)
+            """,
+            ("test-token", uid, "2027-01-01"),
+        )
+
+        statements = (
+            "DELETE FROM users WHERE id=?",
+            "UPDATE users SET id=999999 WHERE id=?",
+        )
+
+        for statement in statements:
+            with self.subTest(statement=statement):
+                with self.assertRaises(sqlite3.IntegrityError):
+                    self.c.execute(statement, (uid,))
+
+    def test_database_invalid_session_update(self):
+        uid = self.c.execute(
+            "SELECT id FROM users LIMIT 1"
+        ).fetchone()[0]
+
+        self.c.execute(
+            """
+            INSERT INTO sessions(token, uid, expires)
+            VALUES (?, ?, ?)
+            """,
+            ("test-token", uid, "2027-01-01"),
+        )
+
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.c.execute(
+                """
+                UPDATE sessions SET uid=999999
+                WHERE token=?
+                """,
+                ("test-token",),
+            )
+
     def setUp(self):
+        clock = patch.object(
+            schedule.dt, "date", wraps=dt.date
+        )
+        mock_date = clock.start()
+        mock_date.today.return_value = dt.date(2026, 12, 1)
+        self.addCleanup(clock.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.addCleanup(setattr, database, "DB", database.DB)
@@ -69,6 +578,649 @@ class ScheduleTests(unittest.TestCase):
     def generate(self, month="2027-01"):
         schedule.generate(self.c, month)
         return schedule.snapshot(self.c, month)["shifts"]
+
+    def api_request(
+        self, port, method, path, body=None, headers=None
+    ):
+        conn = HTTPConnection(
+            "127.0.0.1",
+            port,
+            timeout=10,
+        )
+
+        try:
+            conn.request(
+                method,
+                path,
+                body=body,
+                headers=headers or {},
+            )
+
+            response = conn.getresponse()
+
+            return (
+                response.status,
+                dict(response.getheaders()),
+                response.read(),
+            )
+        finally:
+            conn.close()
+
+    def api_test_session(self):
+        token = "session-api-validation"
+
+        user = self.c.execute(
+            "SELECT id FROM users WHERE name='admin'"
+        ).fetchone()
+
+        expires = (
+            dt.datetime.now(dt.timezone.utc)
+            + dt.timedelta(hours=1)
+        ).isoformat()
+
+        self.c.execute(
+            "INSERT INTO sessions VALUES (?, ?, ?)",
+            (token, user["id"], expires),
+        )
+
+        self.c.commit()
+
+        return {
+            "Cookie": f"session={token}",
+            "X-CSRF": token,
+            "Content-Type": "application/json",
+        }
+
+    def test_api_invalid_json(self):
+        port = self.start_test_server()
+
+        for body in (
+            "{",
+            "null",
+            "[]",
+            "123",
+            '"texto"',
+            "true",
+            "",
+            b"\xff",
+        ):
+            with self.subTest(body=body):
+                status, _, raw = self.api_request(
+                    port,
+                    "POST",
+                    "/api/login",
+                    body,
+                    {"Content-Type": "application/json"},
+                )
+
+                self.assertEqual(status, 400)
+                self.assertIn("error", json.loads(raw))
+
+    def test_api_invalid_content_length(self):
+        port = self.start_test_server()
+
+        for length in ("-1", "abc", "0"):
+            with self.subTest(length=length):
+                status, _, raw = self.api_request(
+                    port,
+                    "POST",
+                    "/api/login",
+                    b"",
+                    {
+                        "Content-Type": "application/json",
+                        "Content-Length": length,
+                    },
+                )
+
+                self.assertEqual(status, 400)
+                self.assertIn("error", json.loads(raw))
+
+    def test_api_body_limit(self):
+        port = self.start_test_server()
+
+        status, _, raw = self.api_request(
+            port,
+            "POST",
+            "/api/login",
+            b"",
+            {
+                "Content-Type": "application/json",
+                "Content-Length": "100001",
+            },
+        )
+
+        self.assertEqual(status, 413)
+        self.assertIn("error", json.loads(raw))
+
+    def test_api_invalid_content_type(self):
+        port = self.start_test_server()
+
+        status, _, _ = self.api_request(
+            port,
+            "POST",
+            "/api/login",
+            "{}",
+            {"Content-Type": "text/plain"},
+        )
+
+        self.assertEqual(status, 415)
+
+    def test_api_transfer_encoding(self):
+        port = self.start_test_server()
+
+        status, _, _ = self.api_request(
+            port,
+            "POST",
+            "/api/login",
+            b"",
+            {
+                "Content-Type": "application/json",
+                "Transfer-Encoding": "chunked",
+                "Content-Length": "2",
+            },
+        )
+
+        self.assertEqual(status, 400)
+
+    def test_api_unknown_routes(self):
+        headers = self.api_test_session()
+        port = self.start_test_server()
+
+        with patch("app.snapshot") as mocked:
+            status, _, _ = self.api_request(
+                port,
+                "GET",
+                "/api/inexistente",
+                headers=headers,
+            )
+
+            self.assertEqual(status, 404)
+            mocked.assert_not_called()
+
+        for path in (
+            "/employee",
+            "/api/inexistente",
+        ):
+            with self.subTest(path=path):
+                status, _, _ = self.api_request(
+                    port,
+                    "POST",
+                    path,
+                    "{}",
+                    headers,
+                )
+
+                self.assertEqual(status, 404)
+
+    def test_api_invalid_months(self):
+        headers = self.api_test_session()
+        port = self.start_test_server()
+
+        for month in (
+            "",
+            "2027-00",
+            "2027-13",
+            "2027-1",
+            "0000-01",
+            "texto",
+            "2027-01-01",
+        ):
+            with self.subTest(month=month):
+                with patch("app.snapshot") as mocked:
+                    status, _, raw = self.api_request(
+                        port,
+                        "GET",
+                        f"/api/data?month={month}",
+                        headers=headers,
+                    )
+
+                    self.assertEqual(status, 400)
+                    self.assertIn("error", json.loads(raw))
+                    mocked.assert_not_called()
+
+    def test_api_expired_session_cleanup(self):
+        user = self.c.execute(
+            "SELECT id FROM users WHERE name='admin'"
+        ).fetchone()
+
+        now = dt.datetime.now(dt.timezone.utc)
+
+        self.c.executemany(
+            "INSERT INTO sessions VALUES (?, ?, ?)",
+            [
+                (
+                    "expired-session",
+                    user["id"],
+                    (now - dt.timedelta(hours=1)).isoformat(),
+                ),
+                (
+                    "valid-session",
+                    user["id"],
+                    (now + dt.timedelta(hours=1)).isoformat(),
+                ),
+            ],
+        )
+
+        port = self.start_test_server()
+
+        status, _, _ = self.api_request(
+            port,
+            "GET",
+            "/api/me",
+            headers={"Cookie": "session=expired-session"},
+        )
+
+        self.assertEqual(status, 401)
+
+        status, data = self.login_request(
+            port,
+            "admin",
+            "SenhaTemporariaTeste123!",
+        )
+
+        self.assertEqual(status, 200)
+        self.assertTrue(data["ok"])
+
+        tokens = {
+            row["token"]
+            for row in self.c.execute(
+                "SELECT token FROM sessions"
+            )
+        }
+
+        self.assertNotIn("expired-session", tokens)
+        self.assertIn("valid-session", tokens)
+        self.assertEqual(len(tokens), 2)
+
+    def test_api_get_database_errors(self):
+        import sqlite3
+
+        headers = self.api_test_session()
+        port = self.start_test_server()
+
+        busy = sqlite3.OperationalError("Detalhe interno")
+        busy.sqlite_errorcode = sqlite3.SQLITE_BUSY
+
+        locked = sqlite3.OperationalError("Detalhe interno")
+        locked.sqlite_errorcode = sqlite3.SQLITE_LOCKED
+
+        cases = (
+            (sqlite3.DatabaseError("Detalhe interno"), 500),
+            (sqlite3.OperationalError("Detalhe interno"), 500),
+            (busy, 503),
+            (locked, 503),
+        )
+
+        for error, expected in cases:
+            with self.subTest(expected=expected, error=error):
+                with patch("app.snapshot", side_effect=error):
+                    status, response_headers, raw = (
+                        self.api_request(
+                            port,
+                            "GET",
+                            "/api/data?month=2027-01",
+                            headers=headers,
+                        )
+                    )
+
+                self.assertEqual(status, expected)
+                self.assertNotIn(
+                    "Detalhe interno",
+                    raw.decode("utf-8"),
+                )
+
+                if expected == 503:
+                    self.assertEqual(
+                        response_headers.get("Retry-After"),
+                        "2",
+                    )
+
+    def test_api_export_releases_database(self):
+        headers = self.api_test_session()
+        port = self.start_test_server()
+
+        def export_with_write(data):
+            with database.connection() as writer:
+                writer.execute("PRAGMA busy_timeout=100")
+                writer.execute("BEGIN IMMEDIATE")
+                writer.execute(
+                    "UPDATE employees SET name=? WHERE id=1",
+                    ("Exportacao teste",),
+                )
+                writer.commit()
+
+            return export_excel(data)
+
+        with patch(
+            "app.export_excel",
+            side_effect=export_with_write,
+        ):
+            status, response_headers, raw = self.api_request(
+                port,
+                "GET",
+                "/api/export?month=2027-01",
+                headers=headers,
+            )
+
+        self.assertEqual(status, 200)
+        self.assertTrue(raw.startswith(b"PK"))
+
+        self.assertIn(
+            "escala-2027-01.xlsx",
+            response_headers["Content-Disposition"],
+        )
+
+        name = self.c.execute(
+            "SELECT name FROM employees WHERE id=1"
+        ).fetchone()["name"]
+
+        self.assertEqual(name, "Exportacao teste")
+
+    def test_api_consistent_read_transaction(self):
+        headers = self.api_test_session()
+
+        self.c.execute("PRAGMA journal_mode=WAL")
+
+        port = self.start_test_server()
+
+        def concurrent_snapshot(c, month):
+            before = c.execute(
+                "SELECT name FROM employees WHERE id=1"
+            ).fetchone()["name"]
+
+            with database.connection() as writer:
+                writer.execute("PRAGMA busy_timeout=1000")
+                writer.execute("BEGIN IMMEDIATE")
+                writer.execute(
+                    "UPDATE employees SET name=? WHERE id=1",
+                    ("Nome atualizado",),
+                )
+                writer.commit()
+
+            after = c.execute(
+                "SELECT name FROM employees WHERE id=1"
+            ).fetchone()["name"]
+
+            return {
+                "before": before,
+                "after": after,
+            }
+
+        with patch(
+            "app.snapshot",
+            side_effect=concurrent_snapshot,
+        ):
+            status, _, raw = self.api_request(
+                port,
+                "GET",
+                "/api/data?month=2027-01",
+                headers=headers,
+            )
+
+        self.assertEqual(status, 200)
+
+        data = json.loads(raw)
+
+        self.assertEqual(data["before"], "Pessoa 0")
+        self.assertEqual(data["after"], data["before"])
+
+        current = self.c.execute(
+            "SELECT name FROM employees WHERE id=1"
+        ).fetchone()["name"]
+
+        self.assertEqual(current, "Nome atualizado")
+
+    def test_security_password_verification(self):
+        from security import verify_password
+
+        password = "SenhaSeguraTeste123!"
+        stored = hashpw(password)
+
+        self.assertTrue(verify_password(password, stored))
+        self.assertFalse(verify_password("incorreta", stored))
+
+    def test_security_random_salt(self):
+        password = "SenhaSeguraTeste123!"
+
+        first = hashpw(password)
+        second = hashpw(password)
+
+        self.assertNotEqual(first, second)
+        self.assertNotEqual(
+            first.split(":")[0],
+            second.split(":")[0],
+        )
+
+    def test_security_invalid_hash(self):
+        from security import verify_password
+
+        for stored in (
+            None,
+            "",
+            "invalido",
+            "abc:def",
+            "z" * 32 + ":" + "0" * 64,
+            "0" * 32 + ":" + "z" * 64,
+        ):
+            with self.subTest(stored=stored):
+                self.assertFalse(
+                    verify_password("SenhaTeste123!", stored)
+                )
+
+    def test_security_invalid_password_type(self):
+        from security import verify_password
+
+        stored = hashpw("SenhaTeste123!")
+
+        for password in (None, 123, [], {}):
+            with self.subTest(password=password):
+                self.assertFalse(
+                    verify_password(password, stored)
+                )
+
+                with self.assertRaises(ValueError):
+                    hashpw(password)
+
+    def test_security_expired_block_reset(self):
+        username = "teste_reset"
+        ip = "127.0.0.1"
+
+        for _ in range(5):
+            register_failed_login(self.c, username, ip)
+
+        expired = (
+            dt.datetime.now(dt.timezone.utc)
+            - dt.timedelta(seconds=1)
+        ).isoformat()
+
+        self.c.execute(
+            """
+            UPDATE login_attempts
+            SET blocked_until=?
+            WHERE username=? AND ip=?
+            """,
+            (expired, username, ip),
+        )
+
+        register_failed_login(self.c, username, ip)
+
+        row = self.c.execute(
+            """
+            SELECT attempts, blocked_until
+            FROM login_attempts
+            WHERE username=? AND ip=?
+            """,
+            (username, ip),
+        ).fetchone()
+
+        self.assertEqual(row["attempts"], 1)
+        self.assertIsNone(row["blocked_until"])
+        self.assertFalse(
+            is_login_blocked(self.c, username, ip)
+        )
+
+    def test_security_active_block_preserved(self):
+        username = "teste_bloqueio"
+        ip = "127.0.0.1"
+
+        for _ in range(5):
+            register_failed_login(self.c, username, ip)
+
+        before = self.c.execute(
+            """
+            SELECT * FROM login_attempts
+            WHERE username=? AND ip=?
+            """,
+            (username, ip),
+        ).fetchone()
+
+        register_failed_login(self.c, username, ip)
+
+        after = self.c.execute(
+            """
+            SELECT * FROM login_attempts
+            WHERE username=? AND ip=?
+            """,
+            (username, ip),
+        ).fetchone()
+
+        self.assertEqual(dict(before), dict(after))
+
+    def test_security_invalid_block_date(self):
+        username = "teste_data"
+        ip = "127.0.0.1"
+
+        register_failed_login(self.c, username, ip)
+
+        for value in ("invalido", "2027-01-01"):
+            with self.subTest(value=value):
+                self.c.execute(
+                    """
+                    UPDATE login_attempts
+                    SET blocked_until=?
+                    WHERE username=? AND ip=?
+                    """,
+                    (value, username, ip),
+                )
+
+                self.assertTrue(
+                    is_login_blocked(self.c, username, ip)
+                )
+
+    def test_security_cleanup_old_attempts(self):
+        from security import cleanup_login_attempts
+
+        now = dt.datetime.now(dt.timezone.utc)
+        old = (now - dt.timedelta(hours=25)).isoformat()
+
+        self.c.executemany(
+            """
+            INSERT INTO login_attempts
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            [
+                ("antigo", "127.0.0.1", 1, None, old),
+                (
+                    "recente",
+                    "127.0.0.1",
+                    1,
+                    None,
+                    now.isoformat(),
+                ),
+                (
+                    "bloqueado",
+                    "127.0.0.1",
+                    5,
+                    (
+                        now + dt.timedelta(minutes=10)
+                    ).isoformat(),
+                    old,
+                ),
+            ],
+        )
+
+        cleanup_login_attempts(self.c)
+
+        names = {
+            row["username"]
+            for row in self.c.execute(
+                "SELECT username FROM login_attempts"
+            )
+        }
+
+        self.assertNotIn("antigo", names)
+        self.assertIn("recente", names)
+        self.assertIn("bloqueado", names)
+
+    def test_security_ip_limit(self):
+        from security import is_ip_blocked
+
+        ip = "127.0.0.1"
+
+        for i in range(29):
+            register_failed_login(
+                self.c,
+                f"usuario_{i}",
+                ip,
+            )
+
+        self.assertFalse(is_ip_blocked(self.c, ip))
+
+        register_failed_login(self.c, "ultimo", ip)
+
+        self.assertTrue(is_ip_blocked(self.c, ip))
+        self.assertFalse(
+            is_ip_blocked(self.c, "127.0.0.2")
+        )
+
+    def test_security_ip_limit_expiration(self):
+        from security import is_ip_blocked
+
+        ip = "127.0.0.1"
+
+        for i in range(30):
+            register_failed_login(
+                self.c,
+                f"usuario_{i}",
+                ip,
+            )
+
+        self.assertTrue(is_ip_blocked(self.c, ip))
+
+        old = (
+            dt.datetime.now(dt.timezone.utc)
+            - dt.timedelta(minutes=16)
+        ).isoformat()
+
+        self.c.execute(
+            """
+            UPDATE login_attempts
+            SET updated_at=?
+            WHERE ip=?
+            """,
+            (old, ip),
+        )
+
+        self.assertFalse(is_ip_blocked(self.c, ip))
+
+    def test_security_api_ip_block(self):
+        for i in range(30):
+            register_failed_login(
+                self.c,
+                f"usuario_{i}",
+                "127.0.0.1",
+            )
+
+        port = self.start_test_server()
+
+        status, data = self.login_request(
+            port,
+            "admin",
+            "SenhaTemporariaTeste123!",
+        )
+
+        self.assertEqual(status, 429)
+        self.assertIn("Muitas tentativas", data["error"])
 
     def test_slots_and_off(self):
         rows = self.generate()
@@ -1515,6 +2667,1144 @@ class ScheduleTests(unittest.TestCase):
                     data["error"],
                     "Credenciais inválidas",
                 )
+
+    def test_generation_insufficient_employees(self):
+        self.c.execute(
+            "UPDATE employees SET active=0 WHERE overnight=1"
+        )
+
+        with self.assertRaises(ValueError):
+            self.generate("2027-01")
+
+    def test_generation_partial_day(self):
+        self.generate("2027-01")
+
+        self.c.execute(
+            "DELETE FROM shifts WHERE day=? AND slot=?",
+            ("2027-01-31", 5),
+        )
+
+        shifts = self.generate("2027-01")
+
+        self.assertEqual(len(shifts), 20)
+        self.assertTrue(all(r["employee"] for r in shifts))
+
+    def test_generation_atomic_failure(self):
+        self.c.execute(
+            """
+            INSERT INTO absences (employee, start, end, kind)
+            SELECT id, '2027-01-10', '2027-01-10', 'Férias'
+            FROM employees
+            WHERE overnight=1
+            """
+        )
+
+        with self.assertRaises(ValueError):
+            self.generate("2027-01")
+
+        count = self.c.execute(
+            "SELECT COUNT(*) FROM shifts"
+        ).fetchone()[0]
+
+        self.assertEqual(count, 0)
+
+    def test_regenerate_preserves_past_days(self):
+        before = self.generate("2026-12")
+
+        with patch.object(
+            schedule.dt, "date", wraps=dt.date
+        ) as mock_date:
+            mock_date.today.return_value = dt.date(2026, 12, 14)
+
+            self.c.execute(
+                "UPDATE shifts SET name=? WHERE day=?",
+                ("Registro histórico", "2026-12-06"),
+            )
+
+            generate_schedule(
+                self.c,
+                {"month": "2026-12"},
+                None,
+                "regenerate",
+            )
+
+        after = schedule.snapshot(self.c, "2026-12")["shifts"]
+
+        self.assertEqual(len(before), len(after))
+
+        historical = [
+            row for row in after
+            if row["day"] == "2026-12-06"
+        ]
+
+        self.assertTrue(historical)
+        self.assertTrue(
+            all(row["name"] == "Registro histórico"
+                for row in historical)
+        )
+
+    def test_manual_past_day(self):
+        self.generate("2026-12")
+
+        with patch.object(
+            schedule.dt, "date", wraps=dt.date
+        ) as mock_date:
+            mock_date.today.return_value = dt.date(2026, 12, 14)
+
+            with self.assertRaisesRegex(
+                ValueError, "não podem ser alteradas"
+            ):
+                update_schedule(
+                    self.c,
+                    {
+                        "month": "2026-12",
+                        "day": "2026-12-06",
+                        "slot": 2,
+                        "employee": 1,
+                        "off": "2026-12-07",
+                        "hours": "",
+                    },
+                    None,
+                    "shift",
+                )
+
+    def test_generation_skips_past_days(self):
+        with patch.object(
+            schedule.dt, "date", wraps=dt.date
+        ) as mock_date:
+            mock_date.today.return_value = dt.date(2026, 12, 14)
+
+            shifts = self.generate("2026-12")
+
+        self.assertEqual(len(shifts), 8)
+        self.assertTrue(
+            all(r["day"] > "2026-12-14" for r in shifts)
+        )
+
+    def test_regenerate_atomic_failure(self):
+        before = self.generate("2027-01")
+
+        self.c.execute(
+            "UPDATE employees SET active=0 WHERE overnight=1"
+        )
+
+        with self.assertRaises(ValueError):
+            generate_schedule(
+                self.c,
+                {"month": "2027-01"},
+                None,
+                "regenerate",
+            )
+
+        after = schedule.snapshot(
+            self.c, "2027-01"
+        )["shifts"]
+
+        self.assertEqual(before, after)
+
+    def test_generation_empty_shift(self):
+        self.generate("2027-01")
+
+        self.c.execute(
+            """
+            UPDATE shifts
+            SET employee=NULL, name='', off=NULL
+            WHERE day=? AND slot=?
+            """,
+            ("2027-01-31", 5),
+        )
+
+        shifts = self.generate("2027-01")
+
+        self.assertEqual(len(shifts), 20)
+        self.assertTrue(
+            all(r["employee"] for r in shifts)
+        )
+
+    def test_empty_shift_preserves_existing(self):
+        self.generate("2027-01")
+
+        self.c.execute(
+            """
+            UPDATE shifts
+            SET employee=NULL, name='', off=NULL
+            WHERE day=? AND slot=?
+            """,
+            ("2027-01-31", 5),
+        )
+
+        before = schedule.snapshot(
+            self.c, "2027-01"
+        )["shifts"]
+
+        after = self.generate("2027-01")
+
+        self.assertEqual(len(after), 20)
+
+        for old, new in zip(before, after):
+            if old["employee"] is not None:
+                self.assertEqual(old, new)
+            else:
+                self.assertIsNotNone(new["employee"])
+
+    def test_empty_shift_preserves_authorized_off(self):
+        self.generate("2027-01")
+
+        self.c.execute(
+            """
+            UPDATE shifts
+            SET off_status='authorized',
+                authorized_by=1,
+                authorized_at='2026-12-14T10:00:00',
+                authorization_reason='Teste de preservação'
+            WHERE day=? AND slot=?
+            """,
+            ("2027-01-31", 2),
+        )
+
+        self.c.execute(
+            """
+            UPDATE shifts
+            SET employee=NULL, name='', off=NULL
+            WHERE day=? AND slot=?
+            """,
+            ("2027-01-31", 5),
+        )
+
+        before = dict(self.c.execute(
+            "SELECT * FROM shifts WHERE day=? AND slot=?",
+            ("2027-01-31", 2),
+        ).fetchone())
+
+        shifts = self.generate("2027-01")
+
+        after = dict(self.c.execute(
+            "SELECT * FROM shifts WHERE day=? AND slot=?",
+            ("2027-01-31", 2),
+        ).fetchone())
+
+        self.assertEqual(before, after)
+        self.assertEqual(len(shifts), 20)
+        self.assertTrue(
+            all(r["employee"] for r in shifts)
+        )
+
+    def test_regenerate_preserves_current_day(self):
+        self.generate("2027-01")
+
+        self.c.execute(
+            "UPDATE shifts SET name=? WHERE day=?",
+            ("Registro protegido", "2027-01-10"),
+        )
+
+        before = schedule.snapshot(
+            self.c, "2027-01"
+        )["shifts"]
+
+        with patch.object(
+            schedule.dt, "date", wraps=dt.date
+        ) as mock_date:
+            mock_date.today.return_value = dt.date(2027, 1, 10)
+
+            generate_schedule(
+                self.c,
+                {"month": "2027-01"},
+                None,
+                "regenerate",
+            )
+
+        after = schedule.snapshot(
+            self.c, "2027-01"
+        )["shifts"]
+
+        self.assertEqual(len(before), len(after))
+
+        self.assertEqual(
+            [r for r in before if r["day"] <= "2027-01-10"],
+            [r for r in after if r["day"] <= "2027-01-10"],
+        )
+
+    def test_authorize_off_past_date(self):
+        with patch.object(
+            schedule.dt, "date", wraps=dt.date
+        ) as mock_date:
+            mock_date.today.return_value = dt.date(2027, 1, 10)
+
+            for off in ("2027-01-08", "2027-01-10"):
+                with self.subTest(off=off):
+                    with self.assertRaisesRegex(
+                        ValueError, "data futura"
+                    ):
+                        authorize_off(
+                            self.c,
+                            {
+                                "month": "2027-01",
+                                "day": "2027-01-03",
+                                "slot": 2,
+                                "off": off,
+                            },
+                            {"id": 1, "role": "admin"},
+                            "authorize_off",
+                        )
+
+    def test_rotation_morning_afternoon_balance(self):
+        for month_number in range(1, 13):
+            self.generate(f"2027-{month_number:02d}")
+
+        distribution = self.c.execute(
+            """
+            SELECT e.id,
+                SUM(CASE WHEN s.slot IN (3, 4)
+                    THEN 1 ELSE 0 END) AS morning,
+                SUM(CASE WHEN s.slot = 5
+                    THEN 1 ELSE 0 END) AS afternoon
+            FROM employees e
+            LEFT JOIN shifts s ON s.employee = e.id
+            WHERE e.active = 1
+            AND e.overnight = 0
+            GROUP BY e.id
+            ORDER BY e.id
+            """
+        ).fetchall()
+
+        for row in distribution:
+            print(dict(row))
+
+        for row in distribution:
+            with self.subTest(employee=row["id"]):
+                self.assertGreater(row["morning"], 0)
+                self.assertGreater(row["afternoon"], 0)
+
+                self.assertLessEqual(
+                    abs(row["morning"] - 2 * row["afternoon"]),
+                    3,
+                )
+
+    def test_deactivate_employee_with_future_shift(self):
+        shifts = self.generate("2027-01")
+        employee_id = next(
+            r["employee"] for r in shifts
+            if r["day"] == "2027-01-31"
+        )
+
+        with self.assertRaisesRegex(
+            ValueError, "escalas futuras"
+        ):
+            toggle_employee(
+                self.c,
+                {"id": employee_id},
+                None,
+                "deactivate",
+            )
+
+        employee = self.c.execute(
+            "SELECT active FROM employees WHERE id=?",
+            (employee_id,),
+        ).fetchone()
+
+        self.assertEqual(employee["active"], 1)
+
+    def test_deactivate_employee_without_future_shift(self):
+        toggle_employee(
+            self.c,
+            {"id": 1},
+            None,
+            "deactivate",
+        )
+
+        employee = self.c.execute(
+            "SELECT active FROM employees WHERE id=?",
+            (1,),
+        ).fetchone()
+
+        self.assertEqual(employee["active"], 0)
+
+    def test_deactivate_employee_with_current_shift(self):
+        shifts = self.generate("2027-01")
+
+        employee_id = next(
+            r["employee"] for r in shifts
+            if r["day"] == "2027-01-31"
+        )
+
+        with patch.object(
+            schedule.dt, "date", wraps=dt.date
+        ) as mock_date:
+            mock_date.today.return_value = dt.date(2027, 1, 31)
+
+            with self.assertRaisesRegex(
+                ValueError, "escalas futuras"
+            ):
+                toggle_employee(
+                    self.c,
+                    {"id": employee_id},
+                    None,
+                    "deactivate",
+                )
+
+        employee = self.c.execute(
+            "SELECT active FROM employees WHERE id=?",
+            (employee_id,),
+        ).fetchone()
+
+        self.assertEqual(employee["active"], 1)
+
+    def test_deactivate_employee_with_past_shifts(self):
+        before = self.generate("2027-01")
+        employee_id = before[0]["employee"]
+
+        with patch.object(
+            schedule.dt, "date", wraps=dt.date
+        ) as mock_date:
+            mock_date.today.return_value = dt.date(2027, 2, 1)
+
+            toggle_employee(
+                self.c,
+                {"id": employee_id},
+                None,
+                "deactivate",
+            )
+
+        employee = self.c.execute(
+            "SELECT active FROM employees WHERE id=?",
+            (employee_id,),
+        ).fetchone()
+
+        after = schedule.snapshot(
+            self.c, "2027-01"
+        )["shifts"]
+
+        self.assertEqual(employee["active"], 0)
+        self.assertEqual(before, after)
+
+    def test_employee_team_change_with_future_shift(self):
+        self.generate("2027-01")
+
+        before = dict(self.c.execute(
+            "SELECT * FROM employees WHERE id=?",
+            (1,),
+        ).fetchone())
+
+        with self.assertRaisesRegex(
+            ValueError, "escalas incompatíveis"
+        ):
+            save_employee(
+                self.c,
+                {
+                    "id": 1,
+                    "name": before["name"],
+                    "day": before["day"],
+                    "morning": 1,
+                    "afternoon": 1,
+                    "overnight": 0,
+                },
+                None,
+                "employee",
+            )
+
+        after = dict(self.c.execute(
+            "SELECT * FROM employees WHERE id=?",
+            (1,),
+        ).fetchone())
+
+        self.assertEqual(before, after)
+
+    def test_employee_team_change_without_future_shift(self):
+        before = dict(self.c.execute(
+            "SELECT * FROM employees WHERE id=?",
+            (1,),
+        ).fetchone())
+
+        save_employee(
+            self.c,
+            {
+                "id": 1,
+                "name": before["name"],
+                "day": before["day"],
+                "morning": 1,
+                "afternoon": 1,
+                "overnight": 0,
+            },
+            None,
+            "employee",
+        )
+
+        after = self.c.execute(
+            "SELECT * FROM employees WHERE id=?",
+            (1,),
+        ).fetchone()
+
+        self.assertEqual(after["morning"], 1)
+        self.assertEqual(after["afternoon"], 1)
+        self.assertEqual(after["overnight"], 0)
+
+    def test_employee_update_nonexistent(self):
+        with self.assertRaisesRegex(
+            ValueError, "Funcionário não encontrado"
+        ):
+            save_employee(
+                self.c,
+                {
+                    "id": 99999,
+                    "name": "Funcionário inexistente",
+                    "day": 1,
+                    "morning": 1,
+                    "afternoon": 1,
+                    "overnight": 0,
+                },
+                None,
+                "employee",
+            )
+
+    def test_employee_team_change_current_shift(self):
+        shifts = self.generate("2027-01")
+
+        employee_id = next(
+            r["employee"] for r in shifts
+            if r["day"] == "2027-01-31"
+            and r["slot"] == 2
+        )
+
+        employee = self.c.execute(
+            "SELECT * FROM employees WHERE id=?",
+            (employee_id,),
+        ).fetchone()
+
+        with patch.object(
+            schedule.dt, "date", wraps=dt.date
+        ) as mock_date:
+            mock_date.today.return_value = dt.date(2027, 1, 31)
+
+            with self.assertRaisesRegex(
+                ValueError, "escalas incompatíveis"
+            ):
+                save_employee(
+                    self.c,
+                    {
+                        "id": employee_id,
+                        "name": employee["name"],
+                        "day": employee["day"],
+                        "morning": 1,
+                        "afternoon": 1,
+                        "overnight": 0,
+                    },
+                    None,
+                    "employee",
+                )
+
+    def test_employee_team_change_preserves_history(self):
+        before = self.generate("2027-01")
+
+        employee = self.c.execute(
+            "SELECT * FROM employees WHERE id=?",
+            (1,),
+        ).fetchone()
+
+        with patch.object(
+            schedule.dt, "date", wraps=dt.date
+        ) as mock_date:
+            mock_date.today.return_value = dt.date(2027, 2, 1)
+
+            save_employee(
+                self.c,
+                {
+                    "id": 1,
+                    "name": employee["name"],
+                    "day": employee["day"],
+                    "morning": 1,
+                    "afternoon": 1,
+                    "overnight": 0,
+                },
+                None,
+                "employee",
+            )
+
+        after = schedule.snapshot(
+            self.c, "2027-01"
+        )["shifts"]
+
+        updated = self.c.execute(
+            "SELECT * FROM employees WHERE id=?",
+            (1,),
+        ).fetchone()
+
+        self.assertEqual(before, after)
+        self.assertEqual(updated["morning"], 1)
+        self.assertEqual(updated["afternoon"], 1)
+        self.assertEqual(updated["overnight"], 0)
+
+    def test_absence_conflicts_with_existing_shift(self):
+        shifts = self.generate("2027-01")
+
+        shift = next(
+            r for r in shifts
+            if r["day"] == "2027-01-03"
+        )
+
+        for kind in ("Férias", "Afastamento", "Folga"):
+            with self.subTest(kind=kind):
+                self.c.execute("SAVEPOINT absence_test")
+
+                try:
+                    with self.assertRaisesRegex(
+                        ValueError, "já está escalado"
+                    ):
+                        save_absence(
+                            self.c,
+                            {
+                                "employee": shift["employee"],
+                                "start": shift["day"],
+                                "end": shift["day"],
+                                "kind": kind,
+                            },
+                            {"id": 1, "role": "admin"},
+                            "absence",
+                        )
+                finally:
+                    self.c.execute(
+                        "ROLLBACK TO SAVEPOINT absence_test"
+                    )
+                    self.c.execute(
+                        "RELEASE SAVEPOINT absence_test"
+                    )
+
+    def test_absence_period_conflicts_with_shift(self):
+        shifts = self.generate("2027-01")
+
+        shift = next(
+            r for r in shifts
+            if r["day"] == "2027-01-10"
+        )
+
+        with self.assertRaisesRegex(
+            ValueError, "já está escalado"
+        ):
+            save_absence(
+                self.c,
+                {
+                    "employee": shift["employee"],
+                    "start": "2027-01-08",
+                    "end": "2027-01-12",
+                    "kind": "Férias",
+                },
+                {"id": 1, "role": "admin"},
+                "absence",
+            )
+
+        count = self.c.execute(
+            "SELECT COUNT(*) FROM absences"
+        ).fetchone()[0]
+
+        self.assertEqual(count, 0)
+
+    def test_absence_without_shift_conflict(self):
+        before = self.generate("2027-01")
+
+        save_absence(
+            self.c,
+            {
+                "employee": 1,
+                "start": "2027-01-05",
+                "end": "2027-01-07",
+                "kind": "Férias",
+            },
+            {"id": 1, "role": "admin"},
+            "absence",
+        )
+
+        absence = self.c.execute(
+            "SELECT * FROM absences WHERE employee=?",
+            (1,),
+        ).fetchone()
+
+        after = schedule.snapshot(
+            self.c, "2027-01"
+        )["shifts"]
+
+        self.assertIsNotNone(absence)
+        self.assertEqual(absence["kind"], "Férias")
+        self.assertEqual(before, after)
+
+    def test_absence_conflicts_with_compensatory_off(self):
+        shifts = self.generate("2027-01")
+
+        shift = next(
+            r for r in shifts
+            if r["off_status"] == "normal"
+            and r["off"]
+        )
+
+        with self.assertRaisesRegex(
+            ValueError, "folga compensatória"
+        ):
+            save_absence(
+                self.c,
+                {
+                    "employee": shift["employee"],
+                    "start": shift["off"],
+                    "end": shift["off"],
+                    "kind": "Férias",
+                },
+                {"id": 1, "role": "admin"},
+                "absence",
+            )
+
+    def test_generation_off_conflicts_with_absence(self):
+        save_absence(
+            self.c,
+            {
+                "employee": 1,
+                "start": "2027-01-04",
+                "end": "2027-01-04",
+                "kind": "Férias",
+            },
+            {"id": 1, "role": "admin"},
+            "absence",
+        )
+
+        shifts = self.generate("2027-01")
+
+        conflicts = [
+            r for r in shifts
+            if r["employee"] == 1
+            and r["off"] == "2027-01-04"
+        ]
+
+        self.assertEqual(conflicts, [])
+        self.assertEqual(len(shifts), 20)
+
+    def test_manual_off_conflicts_with_absence(self):
+        self.generate("2027-01")
+
+        save_absence(
+            self.c,
+            {
+                "employee": 2,
+                "start": "2027-01-04",
+                "end": "2027-01-04",
+                "kind": "Férias",
+            },
+            {"id": 1, "role": "admin"},
+            "absence",
+        )
+
+        before = schedule.snapshot(
+            self.c, "2027-01"
+        )["shifts"]
+
+        with self.assertRaisesRegex(
+            ValueError, "folga compensatória"
+        ):
+            update_schedule(
+                self.c,
+                {
+                    "month": "2027-01",
+                    "day": "2027-01-03",
+                    "slot": 2,
+                    "employee": 2,
+                    "off": "2027-01-04",
+                    "hours": "00:00–03:00 / 03:15–06:00",
+                },
+                {"id": 1, "role": "admin"},
+                "shift",
+            )
+
+        after = schedule.snapshot(
+            self.c, "2027-01"
+        )["shifts"]
+
+        self.assertEqual(before, after)
+
+    def test_generation_all_off_dates_unavailable(self):
+        for employee_id in (1, 2, 3):
+            save_absence(
+                self.c,
+                {
+                    "employee": employee_id,
+                    "start": "2027-01-11",
+                    "end": "2027-01-11",
+                    "kind": "Férias",
+                },
+                {"id": 1, "role": "admin"},
+                "absence",
+            )
+
+        with self.assertRaisesRegex(
+            ValueError, "Funcionários insuficientes"
+        ):
+            self.generate("2027-01")
+
+        shifts = schedule.snapshot(
+            self.c, "2027-01"
+        )["shifts"]
+
+        self.assertEqual(shifts, [])
+
+    def test_holiday_in_locked_month(self):
+        self.generate("2027-01")
+
+        self.c.execute(
+            "UPDATE months SET locked=1 WHERE month=?",
+            ("2027-01",),
+        )
+
+        with self.assertRaisesRegex(
+            ValueError, "bloqueado"
+        ):
+            save_holiday(
+                self.c,
+                {
+                    "day": "2027-01-12",
+                    "name": "Feriado de teste",
+                },
+                {"id": 1, "role": "admin"},
+                "holiday",
+            )
+
+        holiday = self.c.execute(
+            "SELECT 1 FROM holidays WHERE day=?",
+            ("2027-01-12",),
+        ).fetchone()
+
+        self.assertIsNone(holiday)
+
+    def test_remove_holiday_in_locked_month(self):
+        user = {"id": 1, "role": "admin"}
+
+        save_holiday(
+            self.c,
+            {
+                "day": "2027-01-12",
+                "name": "Feriado de teste",
+            },
+            user,
+            "holiday",
+        )
+
+        self.c.execute(
+            "INSERT INTO months(month, locked) VALUES(?, ?)",
+            ("2027-01", 1),
+        )
+
+        with self.assertRaisesRegex(
+            ValueError, "bloqueado"
+        ):
+            remove_holiday(
+                self.c,
+                {"day": "2027-01-12"},
+                user,
+                "remove_holiday",
+            )
+
+        holiday = self.c.execute(
+            "SELECT name FROM holidays WHERE day=?",
+            ("2027-01-12",),
+        ).fetchone()
+
+        self.assertIsNotNone(holiday)
+        self.assertEqual(
+            holiday["name"], "Feriado de teste"
+        )
+
+    def test_save_historical_holiday(self):
+        for day in ("2026-11-30", "2026-12-01"):
+            with self.subTest(day=day):
+                with self.assertRaisesRegex(
+                    ValueError, "anteriores"
+                ):
+                    save_holiday(
+                        self.c,
+                        {"day": day, "name": "Teste"},
+                        {"id": 1, "role": "admin"},
+                        "holiday",
+                    )
+
+                self.assertIsNone(
+                    self.c.execute(
+                        "SELECT 1 FROM holidays WHERE day=?",
+                        (day,),
+                    ).fetchone()
+                )
+
+    def test_remove_historical_holiday(self):
+        day = "2026-11-30"
+
+        self.c.execute(
+            "INSERT INTO holidays VALUES (?, ?)",
+            (day, "Feriado histórico"),
+        )
+
+        with self.assertRaisesRegex(
+            ValueError, "anteriores"
+        ):
+            remove_holiday(
+                self.c,
+                {"day": day},
+                {"id": 1, "role": "admin"},
+                "remove_holiday",
+            )
+
+        self.assertIsNotNone(
+            self.c.execute(
+                "SELECT 1 FROM holidays WHERE day=?",
+                (day,),
+            ).fetchone()
+        )
+
+    def test_holiday_in_generated_month(self):
+        self.generate("2027-01")
+        before = self.c.execute(
+            "SELECT * FROM shifts ORDER BY day, slot"
+        ).fetchall()
+
+        with self.assertRaisesRegex(
+            ValueError, "escalas"
+        ):
+            save_holiday(
+                self.c,
+                {
+                    "day": "2027-01-12",
+                    "name": "Teste",
+                },
+                {"id": 1, "role": "admin"},
+                "holiday",
+            )
+
+        after = self.c.execute(
+            "SELECT * FROM shifts ORDER BY day, slot"
+        ).fetchall()
+
+        self.assertEqual(before, after)
+        self.assertIsNone(
+            self.c.execute(
+                "SELECT 1 FROM holidays WHERE day=?",
+                ("2027-01-12",),
+            ).fetchone()
+        )
+
+    def test_holiday_unlocked_month(self):
+        user = {"id": 1, "role": "admin"}
+        day = "2027-02-09"
+
+        save_holiday(
+            self.c,
+            {"day": day, "name": "Carnaval"},
+            user,
+            "holiday",
+        )
+
+        self.assertIsNotNone(
+            self.c.execute(
+                "SELECT 1 FROM holidays WHERE day=?",
+                (day,),
+            ).fetchone()
+        )
+
+        remove_holiday(
+            self.c,
+            {"day": day},
+            user,
+            "remove_holiday",
+        )
+
+        self.assertIsNone(
+            self.c.execute(
+                "SELECT 1 FROM holidays WHERE day=?",
+                (day,),
+            ).fetchone()
+        )
+
+    def test_database_duplicate_employee_day(self):
+        self.c.execute(
+            """
+            INSERT INTO shifts(day, slot, employee)
+            VALUES (?, ?, ?)
+            """,
+            ("2027-01-03", 3, 4),
+        )
+
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.c.execute(
+                """
+                INSERT INTO shifts(day, slot, employee)
+                VALUES (?, ?, ?)
+                """,
+                ("2027-01-03", 4, 4),
+            )
+
+    def test_database_duplicate_compensatory_off(self):
+        self.c.execute(
+            """
+            INSERT INTO shifts(day, slot, employee, off)
+            VALUES (?, ?, ?, ?)
+            """,
+            ("2027-01-03", 3, 4, "2027-01-02"),
+        )
+
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.c.execute(
+                """
+                INSERT INTO shifts(day, slot, employee, off)
+                VALUES (?, ?, ?, ?)
+                """,
+                ("2027-01-10", 3, 4, "2027-01-02"),
+            )
+
+    def test_database_allows_empty_shifts(self):
+        for slot in (3, 4, 5):
+            self.c.execute(
+                """
+                INSERT INTO shifts(day, slot, employee)
+                VALUES (?, ?, NULL)
+                """,
+                ("2027-01-03", slot),
+            )
+
+        count = self.c.execute(
+            """
+            SELECT COUNT(*) FROM shifts
+            WHERE day=? AND employee IS NULL
+            """,
+            ("2027-01-03",),
+        ).fetchone()[0]
+
+        self.assertEqual(count, 3)
+
+    def test_database_indexes_exist(self):
+        indexes = {
+            row["name"]: row["unique"]
+            for row in self.c.execute(
+                "PRAGMA index_list(shifts)"
+            )
+        }
+
+        self.assertEqual(
+            indexes["uq_shifts_employee_day"], 1
+        )
+        self.assertEqual(
+            indexes["uq_shifts_employee_off"], 1
+        )
+        self.assertIn(
+            "idx_shifts_original_off", indexes
+        )
+
+    def test_database_transaction_rollback(self):
+        self.c.commit()
+
+        with self.assertRaises(sqlite3.IntegrityError):
+            with database.connection() as c:
+                for slot in (3, 4):
+                    c.execute(
+                        """
+                        INSERT INTO shifts(day, slot, employee)
+                        VALUES (?, ?, ?)
+                        """,
+                        ("2027-01-03", slot, 4),
+                    )
+
+        count = self.c.execute(
+            "SELECT COUNT(*) FROM shifts"
+        ).fetchone()[0]
+
+        self.assertEqual(count, 0)
+
+    def test_database_init_preserves_records(self):
+        self.generate("2027-01")
+        self.c.commit()
+
+        before = list(self.c.iterdump())
+
+        database.init()
+        database.init()
+
+        after = list(self.c.iterdump())
+
+        self.assertEqual(before, after)
+
+    def test_database_migration_restores_indexes(self):
+        self.generate("2027-01")
+
+        self.c.execute(
+            "DROP INDEX uq_shifts_employee_day"
+        )
+        self.c.execute(
+            "DROP INDEX uq_shifts_employee_off"
+        )
+        self.c.commit()
+
+        before = self.c.execute(
+            "SELECT * FROM shifts ORDER BY day, slot"
+        ).fetchall()
+
+        database.init()
+
+        after = self.c.execute(
+            "SELECT * FROM shifts ORDER BY day, slot"
+        ).fetchall()
+
+        self.assertEqual(before, after)
+
+        indexes = {
+            row["name"]
+            for row in self.c.execute(
+                "PRAGMA index_list(shifts)"
+            )
+        }
+
+        self.assertIn("uq_shifts_employee_day", indexes)
+        self.assertIn("uq_shifts_employee_off", indexes)
+
+    def test_database_migration_atomic_failure(self):
+        self.c.execute(
+            "DROP INDEX uq_shifts_employee_day"
+        )
+        self.c.execute(
+            "DROP INDEX uq_shifts_employee_off"
+        )
+
+        for slot in (3, 4):
+            self.c.execute(
+                """
+                INSERT INTO shifts(day, slot, employee)
+                VALUES (?, ?, ?)
+                """,
+                ("2027-01-03", slot, 4),
+            )
+
+        self.c.commit()
+        before = list(self.c.iterdump())
+
+        with self.assertRaises(sqlite3.IntegrityError):
+            database.init()
+
+        after = list(self.c.iterdump())
+        self.assertEqual(before, after)
+
+    def test_database_migration_partial_failure(self):
+        self.c.execute(
+            "DROP INDEX uq_shifts_employee_day"
+        )
+        self.c.execute(
+            "DROP INDEX uq_shifts_employee_off"
+        )
+
+        for day in ("2027-01-03", "2027-01-10"):
+            self.c.execute(
+                """
+                INSERT INTO shifts(day, slot, employee, off)
+                VALUES (?, ?, ?, ?)
+                """,
+                (day, 3, 4, "2027-01-02"),
+            )
+
+        self.c.commit()
+        before = list(self.c.iterdump())
+
+        with self.assertRaises(sqlite3.IntegrityError):
+            database.init()
+
+        after = list(self.c.iterdump())
+        self.assertEqual(before, after)
 
 
 if __name__ == "__main__":

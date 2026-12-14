@@ -57,6 +57,44 @@ def save_employee(c, x, u, action):
         )
 
     if x.get("id"):
+        employee = c.execute(
+            "SELECT * FROM employees WHERE id=?",
+            (employee_id,),
+        ).fetchone()
+
+        if not employee:
+            raise ValueError("Funcionário não encontrado.")
+
+        allowed_slots = (
+            (2,) if overnight else (3, 4, 5)
+        )
+
+        team_changed = (
+            employee["morning"],
+            employee["afternoon"],
+            employee["overnight"],
+        ) != (morning, afternoon, overnight)
+
+        if team_changed:
+            future_shifts = c.execute(
+                """
+                SELECT day, slot
+                FROM shifts
+                WHERE employee=?
+                AND day >= ?
+                """,
+                (employee_id, str(dt.date.today())),
+            ).fetchall()
+
+            if any(
+                shift["slot"] not in allowed_slots
+                for shift in future_shifts
+            ):
+                raise ValueError(
+                    "Funcionário possui escalas incompatíveis "
+                    "com a nova equipe."
+                )
+
         c.execute(
             """
             UPDATE employees
@@ -83,6 +121,25 @@ def toggle_employee(c, x, u, action):
 
     if not employee:
         raise ValueError("Funcionário não encontrado.")
+
+    if employee["active"]:
+        future_shift = c.execute(
+            """
+            SELECT day
+            FROM shifts
+            WHERE employee=?
+            AND day >= ?
+            ORDER BY day
+            LIMIT 1
+            """,
+            (employee["id"], str(dt.date.today())),
+        ).fetchone()
+
+        if future_shift:
+            raise ValueError(
+                "Funcionário possui escalas futuras ou no dia atual. "
+                "Reorganize a escala antes de desativá-lo."
+            )
 
     if not employee["active"]:
         duplicate = c.execute(
@@ -159,6 +216,46 @@ def save_absence(c, x, u, action):
                 "O estabelecimento já estará fechado nesta data."
             )
 
+    conflicting_shift = c.execute(
+        """
+        SELECT day
+        FROM shifts
+        WHERE employee=?
+        AND day BETWEEN ? AND ?
+        ORDER BY day
+        LIMIT 1
+        """,
+        (employee_id, str(start), str(end)),
+    ).fetchone()
+
+    if conflicting_shift:
+        raise ValueError(
+            "O funcionário já está escalado em "
+            f"{conflicting_shift['day']}. "
+            "Reorganize a escala antes de cadastrar "
+            "a indisponibilidade."
+        )
+
+    conflicting_off = c.execute(
+        """
+        SELECT off
+        FROM shifts
+        WHERE employee=?
+        AND off BETWEEN ? AND ?
+        ORDER BY off
+        LIMIT 1
+        """,
+        (employee_id, str(start), str(end)),
+    ).fetchone()
+
+    if conflicting_off:
+        raise ValueError(
+            "O funcionário possui folga compensatória em "
+            f"{conflicting_off['off']}. "
+            "Regularize a folga antes de cadastrar "
+            "a indisponibilidade."
+        )
+
     existing = c.execute(
         """
         SELECT 1
@@ -228,6 +325,30 @@ def save_holiday(c, x, u, action):
             "Este feriado nacional já está cadastrado automaticamente."
         )
 
+    locked = c.execute(
+        "SELECT locked FROM months WHERE month=?",
+        (str(holiday_date)[:7],),
+    ).fetchone()
+
+    if locked and locked["locked"]:
+        raise ValueError("Mês bloqueado")
+
+    if holiday_date <= dt.date.today():
+        raise ValueError(
+            "Feriados de hoje ou anteriores não podem ser alterados."
+        )
+
+    if not is_workday(c, holiday_date) and not is_closed_day(holiday_date):
+        later_shift = c.execute(
+            "SELECT 1 FROM shifts WHERE day >= ? LIMIT 1",
+            (str(holiday_date),),
+        ).fetchone()
+        if later_shift:
+            raise ValueError(
+                "Existem escalas nesta data ou posteriores. "
+                "Regularize a escala antes de cadastrar o feriado."
+            )
+
     existing_off = c.execute(
         """
         SELECT 1
@@ -261,6 +382,19 @@ def remove_holiday(c, x, u, action):
             "Feriados nacionais não podem ser excluídos."
         )
 
+    locked = c.execute(
+        "SELECT locked FROM months WHERE month=?",
+        (str(holiday_date)[:7],),
+    ).fetchone()
+
+    if locked and locked["locked"]:
+        raise ValueError("Mês bloqueado")
+
+    if holiday_date <= dt.date.today():
+        raise ValueError(
+            "Feriados de hoje ou anteriores não podem ser alterados."
+        )
+
     existing = c.execute(
         """
         SELECT 1
@@ -287,6 +421,19 @@ def remove_holiday(c, x, u, action):
 
 
 def generate_schedule(c, x, u, action):
+    c.execute("SAVEPOINT schedule_action")
+
+    try:
+        _generate_schedule(c, x, u, action)
+    except Exception:
+        c.execute("ROLLBACK TO SAVEPOINT schedule_action")
+        c.execute("RELEASE SAVEPOINT schedule_action")
+        raise
+    else:
+        c.execute("RELEASE SAVEPOINT schedule_action")
+
+
+def _generate_schedule(c, x, u, action):
     m = x["month"]
     start, end = month(m)
 
@@ -336,8 +483,9 @@ def generate_schedule(c, x, u, action):
             """
             DELETE FROM shifts
             WHERE day BETWEEN ? AND ?
+            AND day > ?
             """,
-            (str(start), str(end)),
+            (str(start), str(end), str(dt.date.today())),
         )
 
     generate(c, m)
@@ -362,6 +510,13 @@ def update_schedule(c, x, u, action):
         )
     else:
         d = date(x["day"])
+
+        if d <= dt.date.today():
+            raise ValueError(
+                "Escalas de hoje ou de dias anteriores "
+                "não podem ser alteradas."
+            )
+
         off = date(x["off"]) if x.get("off") else None
         slot = int(x["slot"])
         eid = int(x["employee"]) if x["employee"] else None
@@ -497,6 +652,23 @@ def update_schedule(c, x, u, action):
                         "Funcionário indisponível nesta data.",
                     )
                 )
+        if eid and off is not None:
+            off_absence = c.execute(
+                """
+                SELECT 1
+                FROM absences
+                WHERE employee=?
+                AND ? BETWEEN start AND end
+                """,
+                (eid, str(off)),
+            ).fetchone()
+
+            if off_absence:
+                raise ValueError(
+                    "A folga compensatória coincide com uma "
+                    "indisponibilidade do funcionário."
+                )
+
         c.execute(
             """
             INSERT INTO shifts (
@@ -542,6 +714,11 @@ def authorize_off(c, x, u, action):
     slot = int(x["slot"])
     new_off = date(x["off"])
     reason = (x.get("reason") or "").strip()
+
+    if new_off <= dt.date.today():
+        raise ValueError(
+            "A nova folga deve ser em uma data futura."
+        )
 
     if str(d)[:7] != m:
         raise ValueError("Data incompatível com o mês.")

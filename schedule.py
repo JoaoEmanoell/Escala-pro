@@ -65,7 +65,20 @@ def is_valid_off(c, employee_id, off):
         (employee_id, str(off)),
     ).fetchone()
 
-    return existing_off is None
+    if existing_off is not None:
+        return False
+
+    absence = c.execute(
+        """
+        SELECT 1
+        FROM absences
+        WHERE employee = ?
+        AND ? BETWEEN start AND end
+        """,
+        (employee_id, str(off)),
+    ).fetchone()
+
+    return absence is None
 
 
 def month(s):
@@ -155,6 +168,19 @@ def validate_generation_order(c, m):
 
 
 def generate(c, m):
+    c.execute("SAVEPOINT schedule_generation")
+
+    try:
+        _generate(c, m)
+    except Exception:
+        c.execute("ROLLBACK TO SAVEPOINT schedule_generation")
+        c.execute("RELEASE SAVEPOINT schedule_generation")
+        raise
+    else:
+        c.execute("RELEASE SAVEPOINT schedule_generation")
+
+
+def _generate(c, m):
     a, b = month(m)
 
     validate_generation_order(c, m)
@@ -172,20 +198,44 @@ def generate(c, m):
 
     d = a
 
+    today = dt.date.today()
+
     while d <= b:
-        existing = c.execute(
-            "SELECT 1 FROM shifts WHERE day=?",
+        if d <= today:
+            d += dt.timedelta(days=1)
+            continue
+
+        existing = rows(
+            c,
+            "SELECT slot, employee FROM shifts WHERE day=?",
             (str(d),),
-        ).fetchone()
+        )
+
+        valid_slots = {shift["slot"] for shift in SHIFTS}
+        existing_slots = {row["slot"] for row in existing}
+
+        filled_slots = {
+            row["slot"]
+            for row in existing
+            if row["employee"] is not None
+        }
+
+        has_legacy = bool(existing_slots - valid_slots)
 
         if (
             is_workday(c, d)
             and not is_closed_day(d)
-            and not existing
+            and not has_legacy
         ):
-            used_employees = set()
+            used_employees = {
+                row["employee"]
+                for row in existing
+                if row["employee"] is not None
+            }
 
             for shift in SHIFTS:
+                if shift["slot"] in filled_slots:
+                    continue
                 candidates = rows(
                     c,
                     """
@@ -256,8 +306,13 @@ def generate(c, m):
                     None,
                 )
 
-                if employee:
-                    used_employees.add(employee["id"])
+                if employee is None:
+                    raise ValueError(
+                        f"Funcionários insuficientes em {d} "
+                        f"para o turno {shift['name']}."
+                    )
+
+                used_employees.add(employee["id"])
 
                 c.execute(
                     """
@@ -272,6 +327,15 @@ def generate(c, m):
                         original_off
                     )
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(day, slot) DO UPDATE SET
+                        employee = excluded.employee,
+                        name = excluded.name,
+                        off = excluded.off,
+                        hours = excluded.hours,
+                        off_status = excluded.off_status,
+                        original_off = excluded.original_off
+                    WHERE shifts.employee IS NULL
+                    AND shifts.off_status IS NOT 'authorized'
                     """,
                     (
                         str(d),
